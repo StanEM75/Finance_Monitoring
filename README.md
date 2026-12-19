@@ -6,6 +6,7 @@
 ### Overview
 
 Monitor a stock portfolio, analyze market trends, and track investment performance.
+The application is accessible [here](https://financial-demo-699815459993.europe-west1.run.app).
 
 ## Tech Stack
 
