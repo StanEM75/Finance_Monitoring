@@ -1,7 +1,7 @@
 # ==============================================================================
-# Lint (dev)
+# Lint (main)
 #
-# Runs all linters on the `dev` branch only (never on `main`).
+# Runs all linters on the `main` branch only.
 # Three independent, parallel jobs:
 #   - ruff     : Python lint + format check   (config: [tool.ruff] in pyproject.toml)
 #   - yamllint : YAML trailing whitespace, indentation, empty lines, ...  (.yamllint)
@@ -9,12 +9,12 @@
 # Configs are shared with pre-commit and local runs, so every context uses
 # the exact same rules.
 # ==============================================================================
-name: Lint (dev)
+name: Lint (main)
 
-# Dev only: triggers exclusively on the dev branch, never on main.
+# Main only: triggers exclusively on the main branch.
 on:
   push:
-    branches: [dev]
+    branches: [main]
 
 permissions:
   contents: read
