@@ -9,10 +9,76 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+from pydantic import BaseModel, HttpUrl, PositiveInt, field_validator
+
+
+def normalize_column_names(
+    dataframe: pd.DataFrame,
+    source_path: Path,
+) -> pd.DataFrame:
+    """Return a dataframe whose column names use stripped lowercase names."""
+    normalized_columns = [str(column).strip().lower() for column in dataframe.columns]
+
+    duplicated_columns = sorted(
+        {
+            column
+            for column in normalized_columns
+            if normalized_columns.count(column) > 1
+        }
+    )
+    if duplicated_columns:
+        duplicates = ", ".join(duplicated_columns)
+        raise ValueError(
+            f"Les colonnes de {source_path} deviennent ambiguës après "
+            f"normalisation : {duplicates}"
+        )
+
+    normalized_dataframe = dataframe.copy()
+    normalized_dataframe.columns = normalized_columns
+    return normalized_dataframe
+
+
+class MarketstackConfig(BaseModel):
+    api_url: HttpUrl
+    api_key_variable: str
+    limit: PositiveInt
+    lookback_months: PositiveInt
+
+    @field_validator("api_url")
+    @classmethod
+    def require_https(cls, api_url: HttpUrl) -> HttpUrl:
+        if api_url.scheme != "https":
+            raise ValueError("The API URL must use HTTPS.")
+        return api_url
+
+    @field_validator("api_key_variable")
+    @classmethod
+    def validate_api_key_variable(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("The 'api_key_variable' parameter cannot be empty.")
+
+        return value
+
+
+class MarketstackRequest(BaseModel):
+    symbols: list[str]
+
+    @field_validator("symbols")
+    @classmethod
+    def validate_symbols(cls, symbols: list[str]) -> list[str]:
+        cleaned_symbols = sorted(
+            {symbol.strip().upper() for symbol in symbols if symbol and symbol.strip()}
+        )
+
+        if not cleaned_symbols:
+            raise ValueError("At least one stock symbol is required.")
+
+        return cleaned_symbols
 
 
 def get_marketstack_stock_data(
-
     # ================================================================================
     #                                     CONSTANTS
     # ================================================================================
@@ -25,13 +91,21 @@ def get_marketstack_stock_data(
             "/usr/local/airflow/include/data/outputs/stocks_to_monitor.csv",
             "symbol",
         ),
-                                                    ),
+    ),
     output_path: str = "/usr/local/airflow/include/data/stock_data.csv",
     api_url: str = "https://api.marketstack.com/v2/eod",
     api_key_variable: str = "API_KEY",
     limit: int = 10_000,
     lookback_months: int = 12,
-                                ) -> dict:
+) -> dict:
+
+    # Validate the task configuration before reading files or calling the API.
+    config = MarketstackConfig(
+        api_url=api_url,
+        api_key_variable=api_key_variable,
+        limit=limit,
+        lookback_months=lookback_months,
+    )
 
     # ================================================================================
     #                              LOAD STOCK SYMBOLS
@@ -45,21 +119,24 @@ def get_marketstack_stock_data(
             path = Path(file_path)
 
             if not path.exists():
-                raise FileNotFoundError(
-                    f"Le fichier de symboles n'existe pas : {path}"
-                )
+                raise FileNotFoundError(f"Le fichier de symboles n'existe pas : {path}")
 
-            dataframe = pd.read_csv(path)
+            dataframe = normalize_column_names(
+                pd.read_csv(path),
+                path,
+            )
+            normalized_symbol_column = symbol_column.strip().lower()
 
-            # Fail with an explicit message if an upstream CSV changed schema.
-            if symbol_column not in dataframe.columns:
+            # Column lookup is case-insensitive because dbt and CSV writers may
+            # preserve identifier casing differently.
+            if normalized_symbol_column not in dataframe.columns:
                 raise ValueError(
                     f"La colonne '{symbol_column}' est absente de {path}. "
                     f"Colonnes disponibles : {dataframe.columns.tolist()}"
                 )
 
             symbols = (
-                dataframe[symbol_column]
+                dataframe[normalized_symbol_column]
                 .dropna()
                 .astype(str)
                 .str.strip()
@@ -74,11 +151,7 @@ def get_marketstack_stock_data(
             ignore_index=True,
         )
 
-        return sorted(
-            symbol
-            for symbol in all_symbols.unique().tolist()
-            if symbol
-        )
+        return sorted(symbol for symbol in all_symbols.unique().tolist() if symbol)
 
     # ================================================================================
     #                                       API CALL
@@ -93,25 +166,23 @@ def get_marketstack_stock_data(
         params = {
             "access_key": api_key,
             "symbols": ",".join(symbols),
-            "limit": limit,
-            "date_from": (
-                today - pd.DateOffset(months=lookback_months)
-            ).date().isoformat(),
+            "limit": config.limit,
+            "date_from": (today - pd.DateOffset(months=config.lookback_months))
+            .date()
+            .isoformat(),
             "date_to": today.date().isoformat(),
         }
 
         try:
             # Use a timeout so an unavailable API does not block an Airflow worker.
             response = requests.get(
-                api_url,
+                str(config.api_url),
                 params=params,
                 timeout=30,
             )
             response.raise_for_status()
         except requests.RequestException as error:
-            raise RuntimeError(
-                f"Échec de l'appel Marketstack : {error}"
-            ) from error
+            raise RuntimeError(f"Échec de l'appel Marketstack : {error}") from error
 
         payload = response.json()
 
@@ -122,18 +193,12 @@ def get_marketstack_stock_data(
             if isinstance(api_error, dict):
                 message = api_error.get("message", str(api_error))
                 code = api_error.get("code", "unknown")
-                raise RuntimeError(
-                    f"Erreur Marketstack {code} : {message}"
-                )
+                raise RuntimeError(f"Erreur Marketstack {code} : {message}")
 
-            raise RuntimeError(
-                f"Erreur Marketstack : {api_error}"
-            )
+            raise RuntimeError(f"Erreur Marketstack : {api_error}")
 
         if "data" not in payload:
-            raise ValueError(
-                "La réponse Marketstack ne contient pas de champ 'data'."
-            )
+            raise ValueError("La réponse Marketstack ne contient pas de champ 'data'.")
 
         return payload
 
@@ -156,9 +221,7 @@ def get_marketstack_stock_data(
             )
 
         deduplication_columns = [
-            column
-            for column in ("symbol", "date")
-            if column in dataframe.columns
+            column for column in ("symbol", "date") if column in dataframe.columns
         ]
 
         if deduplication_columns:
@@ -193,29 +256,23 @@ def get_marketstack_stock_data(
     # ============================================================================
 
     # Airflow injects the API key through an environment variable or secret.
-    api_key = os.getenv(api_key_variable)
+    api_key = os.getenv(config.api_key_variable)
 
     if not api_key:
         raise ValueError(
-            f"La variable d'environnement {api_key_variable} "
-            "n'est pas définie."
+            f"La variable d'environnement {config.api_key_variable} n'est pas définie."
         )
 
-    symbols = load_symbols()
-
-    if not symbols:
-        raise ValueError(
-            "Aucun symbole valide n'a été trouvé dans les CSV."
-        )
+    request = MarketstackRequest(
+        symbols=load_symbols(),
+    )
 
     # Fetch, transform and persist the complete price history.
-    payload = call_marketstack(symbols, api_key)
+    payload = call_marketstack(request.symbols, api_key)
     stock_data = transform_response(payload)
 
     if stock_data.empty:
-        raise ValueError(
-            "Marketstack n'a retourné aucune donnée."
-        )
+        raise ValueError("Marketstack n'a retourné aucune donnée.")
 
     save_dataframe(stock_data)
 
@@ -225,7 +282,7 @@ def get_marketstack_stock_data(
 
     # Return lightweight metadata suitable for an Airflow XCom value.
     return {
-        "symbols_requested": len(symbols),
+        "symbols_requested": len(request.symbols),
         "rows_received": len(stock_data),
         "output_path": output_path,
     }

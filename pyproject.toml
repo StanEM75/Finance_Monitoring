@@ -18,6 +18,7 @@ dependencies = [
     "polars>=1.35.1",
     "pre-commit>=4.3.0",
     "requests>=2.32.5",
+    "ruff>=0.16.6",
     "seaborn>=0.13.2",
     "streamlit>=1.59,<2",
 ]
@@ -26,6 +27,8 @@ dependencies = [
 # Target Python 3.12 (aligned with requires-python).
 target-version = "py312"
 line-length = 88
+# Apply exclusions even when pre-commit passes explicit file paths.
+force-exclude = true
 # Ruff already respects .gitignore; also exclude generated artifacts.
 extend-exclude = [
     "airflow_orchestration/.astro",
